@@ -9,7 +9,7 @@ with an application-specific retriever.
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 import warnings
 
 import torch
@@ -27,6 +27,7 @@ class Document:
     title: str
     text: str
     score: float = 1.0
+    source_document_id: object = None
 
 
 class ExitRAG:
@@ -55,6 +56,7 @@ class ExitRAG:
         gemini_quota_state: Optional[Path] = None,
         gemini_timeout_seconds: int = 300,
         gemini_max_attempts: int = 3,
+        use_reader: bool = True,
     ) -> None:
         """Load the optional paper compressor and downstream reader.
 
@@ -77,6 +79,9 @@ class ExitRAG:
             raise ValueError("reader_backend must be 'transformers' or 'gemini'")
 
         self.use_compressor = use_compressor
+        self.use_reader = use_reader
+        if not use_reader and not use_compressor:
+            raise ValueError("Disabling the reader requires an enabled compressor")
         self.reader_backend = reader_backend
         if self.use_compressor:
             from compressors import EXITCompressor
@@ -101,7 +106,10 @@ class ExitRAG:
         self.reader_tokenizer = None
         self.reader_device = None
         self.gemini_reader = None
-        if reader_backend == "gemini":
+        self.reader_model_id = None
+        if not use_reader:
+            pass
+        elif reader_backend == "gemini":
             if (
                 not gemini_model
                 or not gemini_project_id
@@ -176,6 +184,7 @@ class ExitRAG:
         query: str,
         documents: List[Document],
         threshold: Optional[float] = None,
+        compression_debug_callback: Optional[Callable[[dict], None]] = None,
     ) -> Tuple[str, List[bool], List[float]]:
         """Split, batch-score, and reassemble retrieved documents."""
 
@@ -191,10 +200,23 @@ class ExitRAG:
             query=query,
             documents=self._as_search_results(documents),
             threshold=threshold,
+            collect_debug=compression_debug_callback is not None,
         )
         self._synchronize_cuda()
         self.last_compression_time = time.perf_counter() - started_at
         self.last_compression_result = result
+
+        if compression_debug_callback is not None:
+            for diagnostic in result.diagnostics or ():
+                document = documents[diagnostic["document_index"]]
+                compression_debug_callback({
+                    **diagnostic, "event": "sentence", "query": query,
+                    "source_document_id": document.source_document_id,
+                })
+            compression_debug_callback({
+                "event": "compression_complete", "query": query,
+                "sentence_count": len(result.sentences),
+            })
 
         print(f"Compression time: {self.last_compression_time:.2f}s")
         print(
@@ -202,8 +224,40 @@ class ExitRAG:
         )
         return result.text, list(result.selections), list(result.scores)
 
+    def run_compression(
+        self,
+        query: str,
+        documents: List[Document],
+        compression_threshold: Optional[float] = None,
+        compression_debug_callback: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
+        """Compress without loading or invoking any reader."""
+        text, selections, scores = self.compress_documents(
+            query, documents, compression_threshold, compression_debug_callback,
+        )
+        details = self.last_compression_result
+        original_context = "\n\n".join(
+            f"{d.title}\n{d.text}" if d.title else d.text for d in documents
+        )
+        tokenizer = self.compressor.tokenizer
+        return {
+            "query": query, "compressed_context": text, "answer": None,
+            "sentence_selections": selections, "relevance_scores": scores,
+            "sentences": list(details.sentences),
+            "sentence_document_indices": list(details.document_indices),
+            "sentence_indices": list(details.sentence_indices),
+            "original_tokens": len(tokenizer.encode(original_context, add_special_tokens=False)),
+            "compressed_tokens": len(tokenizer.encode(text, add_special_tokens=False)),
+            "compression_time": self.last_compression_time,
+            "reading_time": None, "generation_time": None,
+            "total_time": self.last_compression_time, "reader_usage": {},
+        }
+
     def generate_answer(self, query: str, context: str) -> Tuple[str, float]:
         """Generate an answer with the paper's Table 7 reader prompt."""
+
+        if not self.use_reader:
+            raise RuntimeError("Reader is disabled; call run_compression() instead")
 
         self._synchronize_cuda()
         started_at = time.perf_counter()
@@ -264,8 +318,12 @@ class ExitRAG:
         query: str,
         documents: List[Document],
         compression_threshold: Optional[float] = None,
+        compression_debug_callback: Optional[Callable[[dict], None]] = None,
     ) -> dict:
         """Run optional compression and reading with paper latency fields."""
+
+        if not self.use_reader:
+            raise RuntimeError("Reader is disabled; call run_compression() instead")
 
         original_context = "\n\n".join(
             f"{document.title}\n{document.text}" if document.title else document.text
@@ -276,6 +334,7 @@ class ExitRAG:
                 query=query,
                 documents=documents,
                 threshold=compression_threshold,
+                compression_debug_callback=compression_debug_callback,
             )
             details = self.last_compression_result
             sentences = list(details.sentences)

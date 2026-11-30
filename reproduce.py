@@ -19,12 +19,14 @@ import statistics
 import string
 import subprocess
 import sys
+from uuid import uuid4
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
 from exit_rag import Document, ExitRAG
 from gemini_reader import DailyQuotaReached, GeminiAPIError, GeminiQuota
+from compressor_debug import CompressorDebugWriter, SCHEMA_VERSION
 
 
 PAPER_SPLITS = {
@@ -139,6 +141,7 @@ def get_documents(example: Dict, top_k: int) -> List[Document]:
                 title=str(context.get("title") or ""),
                 text=context["text"],
                 score=float(context.get("score", 1.0)),
+                source_document_id=context.get("id", context.get("docid")),
             )
         )
     return documents
@@ -233,12 +236,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device")
     parser.add_argument("--cache-dir", default="./cache")
     parser.add_argument("--no-4bit", action="store_true")
+    parser.add_argument("--compressor-only", action="store_true",
+                        help="Only compress; do not load or invoke the reader")
+    parser.add_argument("--debug-compressor", action="store_true",
+                        help="Save per-sentence logits, prompts and top tokens as JSONL")
+    parser.add_argument("--debug-compressor-output", type=Path)
     parser.add_argument(
         "--no-compressor",
         action="store_true",
         help="Pass retrieved documents directly to the reader without EXIT compression",
     )
     args = parser.parse_args()
+
+    if args.no_compressor and (args.compressor_only or args.debug_compressor):
+        parser.error("--compressor-only/--debug-compressor cannot be used with --no-compressor")
+    if args.debug_compressor_output is not None and not args.debug_compressor:
+        parser.error("--debug-compressor-output requires --debug-compressor")
+    if args.debug_compressor:
+        args.debug_compressor_output = args.debug_compressor_output or args.output.with_name(
+            args.output.stem + ".compressor-debug.jsonl"
+        )
+        protected = [args.input, args.output, args.output.with_suffix(".summary.json"),
+                     args.output.with_suffix(args.output.suffix + ".progress.json")]
+        if args.debug_compressor_output.resolve() in [path.resolve() for path in protected]:
+            parser.error("Debug output must be separate from input, output and run metadata")
 
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
@@ -250,9 +271,9 @@ def parse_args() -> argparse.Namespace:
         parser.error("--batch-size must be at least 1")
     if not 0.0 <= args.threshold <= 1.0:
         parser.error("--threshold must be between 0 and 1")
-    if args.reader_backend == "gemini" and args.latency_repeats != 1:
+    if not args.compressor_only and args.reader_backend == "gemini" and args.latency_repeats != 1:
         parser.error("Gemini API runs require --latency-repeats 1 to avoid duplicate billable calls")
-    if args.reader_backend == "gemini" and args.warmup_runs:
+    if not args.compressor_only and args.reader_backend == "gemini" and args.warmup_runs:
         parser.error("Gemini API runs do not support warm-up calls; they consume API quota")
     return args
 
@@ -282,7 +303,7 @@ def main() -> None:
     quota_state_path = None
     gemini_timeout_seconds = 300
     gemini_max_attempts = 3
-    if args.reader_backend == "gemini":
+    if not args.compressor_only and args.reader_backend == "gemini":
         if args.gemini_config is None:
             raise ValueError("--gemini-config is required with --reader-backend gemini")
         if not os.environ.get("GEMINI_API_KEY"):
@@ -317,40 +338,6 @@ def main() -> None:
             safe_model_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", gemini_model)
             quota_state_path = Path(args.cache_dir) / f"gemini-quota-{safe_model_name}.json"
 
-    rag = ExitRAG(
-        compression_base_model=args.compression_base_model,
-        compression_model=args.compression_model,
-        reader_model=args.reader_model,
-        device=args.device,
-        batch_size=args.batch_size,
-        threshold=args.threshold,
-        cache_dir=args.cache_dir,
-        compression_base_revision=args.compression_base_revision,
-        compression_revision=args.compression_revision,
-        reader_revision=args.reader_revision,
-        load_compressor_in_4bit=not args.no_4bit,
-        max_new_tokens=args.max_new_tokens,
-        use_compressor=not args.no_compressor,
-        reader_backend=args.reader_backend,
-        gemini_model=gemini_model,
-        gemini_project_id=gemini_project_id,
-        gemini_quota=gemini_quota,
-        gemini_quota_state=quota_state_path,
-        gemini_timeout_seconds=gemini_timeout_seconds,
-        gemini_max_attempts=gemini_max_attempts,
-    )
-
-    if args.warmup_runs:
-        warmup_example = examples[0]
-        warmup_query = get_query(warmup_example)
-        warmup_documents = get_documents(warmup_example, args.top_k)
-        for _ in range(args.warmup_runs):
-            rag.run_rag(
-                warmup_query,
-                warmup_documents,
-                compression_threshold=args.threshold,
-            )
-
     args.output.parent.mkdir(parents=True, exist_ok=True)
     input_digest = file_sha256(args.input)
     progress_path = args.output.with_suffix(args.output.suffix + ".progress.json")
@@ -371,6 +358,26 @@ def main() -> None:
         "compression_model": args.compression_model,
         "batch_size": args.batch_size,
     }
+    if args.compressor_only:
+        run_fingerprint["compressor_only"] = True
+    if args.compressor_only or args.debug_compressor:
+        run_fingerprint["compression_settings"] = {
+            "load_in_4bit": not args.no_4bit, "device": args.device,
+            "base_revision": args.compression_base_revision,
+            "adapter_revision": args.compression_revision,
+        }
+    if args.debug_compressor:
+        run_fingerprint.update({
+            "debug_compressor": True,
+            "debug_compressor_output": str(args.debug_compressor_output.resolve()),
+            "debug_schema_version": SCHEMA_VERSION,
+        })
+    if args.debug_compressor and not progress_path.exists():
+        debug_metadata = args.debug_compressor_output.with_suffix(
+            args.debug_compressor_output.suffix + ".metadata.json"
+        )
+        if args.debug_compressor_output.exists() or debug_metadata.exists():
+            raise ValueError("Debug output already exists without this run's manifest; choose new output paths")
     if progress_path.exists():
         saved_fingerprint = json.loads(progress_path.read_text(encoding="utf-8"))
         if saved_fingerprint != run_fingerprint:
@@ -388,6 +395,66 @@ def main() -> None:
             encoding="utf-8",
         )
 
+    debug_writer = None
+    if args.debug_compressor:
+        if args.output.exists() and args.output.stat().st_size and not args.debug_compressor_output.exists():
+            raise ValueError("Debug log is missing for this resumed run; choose new output paths")
+        debug_writer = CompressorDebugWriter(args.debug_compressor_output)
+
+    rag = ExitRAG(
+        compression_base_model=args.compression_base_model,
+        compression_model=args.compression_model,
+        reader_model=args.reader_model,
+        device=args.device,
+        batch_size=args.batch_size,
+        threshold=args.threshold,
+        cache_dir=args.cache_dir,
+        compression_base_revision=args.compression_base_revision,
+        compression_revision=args.compression_revision,
+        reader_revision=args.reader_revision,
+        load_compressor_in_4bit=not args.no_4bit,
+        max_new_tokens=args.max_new_tokens,
+        use_compressor=not args.no_compressor,
+        use_reader=not args.compressor_only,
+        reader_backend=args.reader_backend,
+        gemini_model=gemini_model,
+        gemini_project_id=gemini_project_id,
+        gemini_quota=gemini_quota,
+        gemini_quota_state=quota_state_path,
+        gemini_timeout_seconds=gemini_timeout_seconds,
+        gemini_max_attempts=gemini_max_attempts,
+    )
+
+    run_pipeline = rag.run_compression if args.compressor_only else rag.run_rag
+    if args.debug_compressor:
+        debug_writer.write_metadata({
+            "run_fingerprint": run_fingerprint,
+            "compression_base_revision": resolved_revision(rag.compressor.base_model),
+            "compression_adapter_revision": resolved_adapter_revision(rag.compressor.model),
+            "requested_revisions": {
+                "base": args.compression_base_revision, "adapter": args.compression_revision,
+            },
+            "precision": {
+                "weights": "4bit_nf4_double_quant" if not args.no_4bit else str(next(rag.compressor.model.parameters()).dtype),
+                "compute": "float16" if rag.compressor.device.type == "cuda" else "float32",
+                "label_softmax": "float32",
+            },
+            "torch": torch.__version__, "cuda_runtime": torch.version.cuda,
+            "attention_implementation": getattr(rag.compressor.model.config, "_attn_implementation", None),
+            "packages": package_versions(["transformers", "peft", "accelerate", "bitsandbytes", "spacy"]),
+        })
+
+    if args.warmup_runs:
+        warmup_example = examples[0]
+        warmup_query = get_query(warmup_example)
+        warmup_documents = get_documents(warmup_example, args.top_k)
+        for _ in range(args.warmup_runs):
+            run_pipeline(
+                warmup_query,
+                warmup_documents,
+                compression_threshold=args.threshold,
+            )
+
     records_by_index = {}
     if args.output.exists():
         with args.output.open("r", encoding="utf-8") as previous_output:
@@ -403,10 +470,19 @@ def main() -> None:
         answers = get_answers(example)
         documents = get_documents(example, args.top_k)
         try:
-            runs = [
-                rag.run_rag(query, documents, compression_threshold=args.threshold)
-                for _ in range(args.latency_repeats)
-            ]
+            runs, attempt_ids = [], []
+            for repeat_index in range(args.latency_repeats):
+                debug_options = {}
+                if debug_writer is not None:
+                    attempt_id = uuid4().hex
+                    attempt_ids.append(attempt_id)
+                    debug_options["compression_debug_callback"] = debug_writer.callback(
+                        query_index=index, query_id=example.get("id", example.get("_id", index)),
+                        attempt_id=attempt_id, repeat_index=repeat_index, top_k=args.top_k,
+                    )
+                runs.append(run_pipeline(
+                    query, documents, compression_threshold=args.threshold, **debug_options,
+                ))
         except DailyQuotaReached as exc:
             print(f"Gemini run paused safely: {exc}", file=sys.stderr)
             break
@@ -423,7 +499,7 @@ def main() -> None:
         compression_times = [run["compression_time"] for run in runs]
         reading_times = [run["reading_time"] for run in runs]
         total_times = [run["total_time"] for run in runs]
-        em, f1 = score_answer(result["answer"], answers)
+        em, f1 = (None, None) if args.compressor_only else score_answer(result["answer"], answers)
 
         record = {
             "index": index,
@@ -442,10 +518,14 @@ def main() -> None:
             "original_tokens": result["original_tokens"],
             "compressed_tokens": result["compressed_tokens"],
             "compression_latency": latency_summary(compression_times),
-            "reading_latency": latency_summary(reading_times),
+            "reading_latency": None if args.compressor_only else latency_summary(reading_times),
             "total_latency": latency_summary(total_times),
             "reader_usage": result.get("reader_usage", {}),
         }
+        if args.compressor_only:
+            record["mode"] = "compressor_only"
+        if debug_writer is not None:
+            record["compression_debug_attempt_ids"] = attempt_ids
         with args.output.open("a", encoding="utf-8") as output_file:
             output_file.write(json.dumps(record, ensure_ascii=False) + "\n")
             output_file.flush()
@@ -500,7 +580,7 @@ def main() -> None:
         "input_sha256": input_digest,
         "examples": len(records),
         "top_k": args.top_k,
-        "metrics_percent": {
+        "metrics_percent": None if args.compressor_only else {
             "exact_match": 100.0 * mean(exact_matches),
             "f1": 100.0 * mean(f1_scores),
             "scored_examples": len(exact_matches),
@@ -509,6 +589,7 @@ def main() -> None:
             "original_mean": mean(original_tokens),
             "compressed_mean": mean(compressed_tokens),
             "scope": (
+                "context tokens; compressor tokenizer" if args.compressor_only else
                 "reader prompt input tokens, including the question and fixed instructions"
                 if args.reader_backend == "gemini"
                 else "context tokens"
@@ -521,11 +602,11 @@ def main() -> None:
         },
         "latency_seconds": {
             "compression": pooled_latency("compression_latency"),
-            "reading": pooled_latency("reading_latency"),
+            "reading": None if args.compressor_only else pooled_latency("reading_latency"),
             "total": pooled_latency("total_latency"),
             "repeats": args.latency_repeats,
             "warmup_runs": args.warmup_runs,
-            "backend": args.reader_backend,
+            "backend": None if args.compressor_only else args.reader_backend,
             "paper_backend": "vLLM 0.5.5",
             "reader_api_usage": reader_usage_totals,
         },
@@ -542,7 +623,7 @@ def main() -> None:
                 "compression_adapter": (
                     args.compression_revision if rag.use_compressor else None
                 ),
-                "reader": args.reader_revision,
+                "reader": None if args.compressor_only else args.reader_revision,
             },
             "resolved_revisions": {
                 "compression_base": (
@@ -630,6 +711,20 @@ def main() -> None:
             "The paper does not publish exact dataset/index/model revisions; pin and record them for strict reruns.",
         ],
     }
+    if args.compressor_only:
+        summary["mode"] = "compressor_only"
+        summary["sentences"] = {
+            "total": sum(len(record["sentences"]) for record in records),
+            "selected": sum(sum(record["sentence_selections"]) for record in records),
+        }
+        for key in ("temperature", "top_p", "thinking_level", "max_new_tokens"):
+            summary["inference"][key] = None
+        summary["notes"] = ["Compressor-only: no reader loaded or called; QA metrics are unavailable."]
+    if args.debug_compressor:
+        summary["compression_debug"] = {
+            "path": str(args.debug_compressor_output.resolve()), "schema_version": SCHEMA_VERSION,
+        }
+        summary["notes"].append("Debug collection adds overhead; do not compare this run's latency with normal inference.")
     summary_path = args.output.with_suffix(".summary.json")
     with summary_path.open("w", encoding="utf-8") as summary_file:
         json.dump(summary, summary_file, ensure_ascii=False, indent=2)

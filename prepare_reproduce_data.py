@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export HotpotQA distractor validation contexts as reproduce.py JSONL."""
+"""Export supported QA datasets to reproduce.py JSONL."""
 
 from __future__ import annotations
 
@@ -20,17 +20,23 @@ except ImportError as exc:  # pragma: no cover - depends on optional install
     ) from exc
 
 
-DATASET_ID = "hotpotqa/hotpot_qa"
-CONFIG = "distractor"
-SPLIT = "validation"
+DATASETS = {
+    "hotpotqa": ("hotpotqa/hotpot_qa", "distractor", "validation"),
+    "2wiki": ("parquet", None, "dev"),
+}
+TWO_WIKI_DEV = (
+    "https://huggingface.co/datasets/xanhho/2WikiMultihopQA/resolve/main/dev.parquet"
+)
 logging.basicConfig(format="%(levelname)s: %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Export HotpotQA distractor validation to reproduce.py JSONL"
+        description="Export a QA split to reproduce.py JSONL"
     )
+    parser.add_argument("--dataset", choices=sorted(DATASETS), default="hotpotqa")
+    parser.add_argument("--split", help="Dataset split (defaults to the benchmark split)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache-dir", type=Path, default=Path("./cache/huggingface"))
     parser.add_argument("--limit", type=int, help="Optional leading subset for a pilot run")
@@ -86,6 +92,20 @@ def normalize_example(row: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def normalize_2wiki_question(row: Mapping[str, Any]) -> Dict[str, Any]:
+    question = row.get("question")
+    answer = row.get("answer")
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError(f"2Wiki row {row.get('_id')!r} has no question")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError(f"2Wiki row {row.get('_id')!r} has no answer")
+    return {
+        "id": str(row.get("_id", "")),
+        "question": question.strip(),
+        "answers": [answer.strip()],
+    }
+
+
 def normalize_question(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Export evaluation inputs without relying on dataset-provided contexts."""
     question = row.get("question")
@@ -111,12 +131,22 @@ def sha256_file(path: Path) -> str:
 
 def main() -> None:
     args = parse_args()
-    raw_dataset = load_dataset(
-        DATASET_ID,
-        CONFIG,
-        split=SPLIT,
-        cache_dir=str(args.cache_dir),
-    )
+    dataset_id, config, default_split = DATASETS[args.dataset]
+    split = args.split or default_split
+    if args.dataset == "2wiki":
+        raw_dataset = load_dataset(
+            "parquet",
+            data_files={split: TWO_WIKI_DEV},
+            split=split,
+            cache_dir=str(args.cache_dir),
+        )
+    else:
+        raw_dataset = load_dataset(
+            dataset_id,
+            config,
+            split=split,
+            cache_dir=str(args.cache_dir),
+        )
     source_split_examples = len(raw_dataset)
     if args.limit is not None:
         raw_dataset = raw_dataset.select(range(min(args.limit, len(raw_dataset))))
@@ -130,7 +160,12 @@ def main() -> None:
             for row in raw_dataset:
                 if args.questions_only:
                     output_file.write(
-                        json.dumps(normalize_question(row), ensure_ascii=False) + "\n"
+                    json.dumps(
+                        normalize_2wiki_question(row)
+                        if args.dataset == "2wiki"
+                        else normalize_question(row),
+                        ensure_ascii=False,
+                    ) + "\n"
                     )
                     count += 1
                     continue
@@ -171,9 +206,11 @@ def main() -> None:
         raise
 
     manifest = {
-        "source_dataset": DATASET_ID,
-        "config": CONFIG,
-        "split": SPLIT,
+        "source_dataset": (
+            "xanhho/2WikiMultihopQA" if args.dataset == "2wiki" else dataset_id
+        ),
+        "config": config,
+        "split": split,
         "source_split_examples": source_split_examples,
         "input_examples": len(raw_dataset),
         "export_mode": "questions_only" if args.questions_only else "with_contexts",

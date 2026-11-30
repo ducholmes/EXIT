@@ -7,7 +7,7 @@ and reusable compressor from drifting away from the paper implementation.
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Callable, Iterable, Sequence, Tuple, TypeVar
+from typing import Callable, Iterable, Optional, Sequence, Tuple, TypeVar
 
 
 COMPRESSION_PROMPT_TEMPLATE = """<start_of_turn>user
@@ -60,6 +60,7 @@ class CompressionResult:
     selections: Tuple[bool, ...]
     scores: Tuple[float, ...]
     selected_sentences: Tuple[str, ...]
+    diagnostics: Optional[Tuple[dict, ...]] = None
 
 
 def build_compression_prompt(query: str, context: str, sentence: str) -> str:

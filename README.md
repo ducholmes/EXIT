@@ -158,6 +158,44 @@ neighboring `*.summary.json` records metrics, token retention, per-stage
 latency, input SHA-256, Git SHA, requested/resolved model revisions, and the
 runtime environment.
 
+### Inspect compressor logits without a reader
+
+```bash
+python reproduce.py \
+  --input data/hotpotqa-dev.jsonl \
+  --output results/hotpotqa-top5-compressor-debug.jsonl \
+  --dataset hotpotqa --top-k 5 --batch-size 1 --limit 5 \
+  --compressor-only --debug-compressor
+```
+
+`--compressor-only` loads only EXIT: it does not load a reader model/tokenizer,
+call a reader API, or score answers. Prediction, EM/F1 and reading latency are
+`null`; token counts use the compressor tokenizer. It also works without debug.
+`--debug-compressor` alone keeps the full compression-and-reader pipeline.
+
+The default diagnostic file is `<output-stem>.compressor-debug.jsonl`. Override
+it with `--debug-compressor-output PATH`. Each `sentence` event contains query,
+document and sentence indices (all zero-based), the source document ID when
+available, the exact prompt, token lengths, batch position, Yes/No logits and
+token IDs, normalized and full-vocabulary probabilities, label mass, threshold,
+selection and the top five next-token candidates. Source IDs come from `ctxs.id`
+or `ctxs.docid`; missing IDs are `null`. Model/runtime metadata lives in the
+adjacent `*.compressor-debug.jsonl.metadata.json` file.
+
+The logger commits a `compression_complete` event before the reader runs, so
+diagnostics survive reader failures. Each attempt/repeat has its own
+`attempt_id`; successful main-output records reference these through
+`compression_debug_attempt_ids`. Warmups are not logged. Rerun the same command
+to resume; choose new output paths when changing modes or inference settings.
+Interrupted attempts remain available for inspection. Only an unterminated
+final debug line is discarded on resume; corruption in complete lines is an error.
+
+In `notebooks/kaggle_hotpotqa_full_pipeline.ipynb`, enable `COMPRESSOR_ONLY` and
+`DEBUG_COMPRESSOR`, and set `RUN_LIMIT = 5` for a small diagnostic run. The
+baseline reader cells are skipped in compressor-only mode. The inspection cell
+filters logs by query/document/sentence and displays prompts and top tokens.
+Debug collection adds overhead; do not use its latency to benchmark inference.
+
 ### HotpotQA distractor validation with a Gemma API reader
 
 The provided Hugging Face contexts can be used directly for a paired

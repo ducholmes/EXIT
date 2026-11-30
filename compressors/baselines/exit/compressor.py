@@ -1,6 +1,7 @@
 """EXIT context-aware extractive compression."""
 
 from collections import OrderedDict
+from dataclasses import replace
 from contextlib import nullcontext
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 import warnings
@@ -200,10 +201,22 @@ class EXITCompressor(BaseCompressor):
     ) -> Tuple[List[str], torch.Tensor]:
         """Score one batch using normalized Yes-vs-No next-token logits."""
 
+        predictions, probabilities, _ = self._forward_batch(queries, contexts, sentences)
+        return predictions, probabilities
+
+    def _forward_batch(
+        self,
+        queries: List[str],
+        contexts: List[str],
+        sentences: List[str],
+        collect_debug: bool = False,
+    ):
+        """Run one forward; optionally copy small diagnostic records to CPU."""
+
         if not (len(queries) == len(contexts) == len(sentences)):
             raise ValueError("queries, contexts, and sentences must have equal length")
         if not queries:
-            return [], torch.empty((0, 2), dtype=torch.float32)
+            return [], torch.empty((0, 2), dtype=torch.float32), []
 
         prompts = [
             build_compression_prompt(query, context, sentence)
@@ -262,7 +275,45 @@ class EXITCompressor(BaseCompressor):
             "Yes" if label_index == 0 else "No"
             for label_index in probabilities.argmax(dim=1).cpu().tolist()
         ]
-        return predictions, probabilities
+        diagnostics = []
+        if collect_debug:
+            full_log_normalizer = torch.logsumexp(next_token_logits.float(), dim=1)
+            top_values, top_ids = next_token_logits.float().topk(
+                min(5, next_token_logits.shape[-1]), dim=1
+            )
+            top_probabilities = torch.exp(top_values - full_log_normalizer[:, None])
+            full_label_probabilities = torch.exp(label_logits - full_log_normalizer[:, None])
+            for i, prompt in enumerate(prompts):
+                yes_logit, no_logit = label_logits[i].detach().cpu().tolist()
+                p_yes, p_no = probabilities[i].detach().cpu().tolist()
+                p_yes_full, p_no_full = full_label_probabilities[i].detach().cpu().tolist()
+                token_ids = top_ids[i].detach().cpu().tolist()
+                diagnostics.append({
+                    "prompt": prompt,
+                    "prompt_tokens": int(prompt_lengths[i].item()),
+                    "padded_batch_tokens": int(inputs["input_ids"].shape[1]),
+                    "batch_position": i,
+                    "yes_token_id": self.yes_token_id,
+                    "no_token_id": self.no_token_id,
+                    "yes_logit": yes_logit,
+                    "no_logit": no_logit,
+                    "logit_margin": yes_logit - no_logit,
+                    "p_yes_normalized": p_yes,
+                    "p_no_normalized": p_no,
+                    "p_yes_full_vocab": p_yes_full,
+                    "p_no_full_vocab": p_no_full,
+                    "label_mass": float(label_mass[i].item()),
+                    "top_tokens": [
+                        {"token_id": token_id,
+                         "text": self.tokenizer.decode([token_id]),
+                         "logit": value, "probability": probability}
+                        for token_id, value, probability in zip(
+                            token_ids, top_values[i].detach().cpu().tolist(),
+                            top_probabilities[i].detach().cpu().tolist(),
+                        )
+                    ],
+                })
+        return predictions, probabilities, diagnostics
 
     def score_sentences(
         self,
@@ -311,7 +362,6 @@ class EXITCompressor(BaseCompressor):
                 text=" ".join(values["fragments"]),
             )
             for key, values in grouped.items()
-            if values["fragments"]
         ]
 
     def compress_with_details(
@@ -319,6 +369,7 @@ class EXITCompressor(BaseCompressor):
         query: str,
         documents: Sequence[SearchResult],
         threshold: Optional[float] = None,
+        collect_debug: bool = False,
     ) -> CompressionResult:
         """Run all three EXIT stages and return sentence-level details."""
 
@@ -329,12 +380,34 @@ class EXITCompressor(BaseCompressor):
             source_documents,
             sentence_splitter=self.sentence_splitter,
         )
-        scores = self.score_sentences(
-            query=query,
-            contexts=[candidate.context for candidate in candidates],
-            sentences=[candidate.sentence for candidate in candidates],
-        )
-        return assemble_compression(candidates, scores, active_threshold)
+        if not collect_debug:
+            scores = self.score_sentences(
+                query=query,
+                contexts=[candidate.context for candidate in candidates],
+                sentences=[candidate.sentence for candidate in candidates],
+            )
+            return assemble_compression(candidates, scores, active_threshold)
+
+        scores, diagnostics = [], []
+        for batch_index, batch in enumerate(batched(candidates, self.batch_size)):
+            _, probabilities, batch_diagnostics = self._forward_batch(
+                [query] * len(batch), [c.context for c in batch],
+                [c.sentence for c in batch], collect_debug=True,
+            )
+            scores.extend(probabilities[:, 0].detach().cpu().tolist())
+            for candidate, diagnostic in zip(batch, batch_diagnostics):
+                document = source_documents[candidate.document_index]
+                diagnostics.append({
+                    **diagnostic, "batch_index": batch_index,
+                    "document_index": candidate.document_index,
+                    "document_title": document.title,
+                    "sentence_index": candidate.sentence_index,
+                    "sentence": candidate.sentence, "threshold": active_threshold,
+                })
+        result = assemble_compression(candidates, scores, active_threshold)
+        for diagnostic, selected in zip(diagnostics, result.selections):
+            diagnostic["selected"] = selected
+        return replace(result, diagnostics=tuple(diagnostics))
 
     def compress(
         self,
