@@ -256,6 +256,13 @@ class DatasetStore:
                 'see https://en.wikipedia.org/wiki/Wikipedia:Copyrights . '
                 'Embeddings are the official Contriever-MSMARCO artifacts. '
                 'This Dataset contains selected retrieval state, not credentials or raw downloads.')})
+        # Callers preparing a different corpus can supply attribution without
+        # changing the existing Wikipedia workflow's default metadata.
+        if self.config.get('dataset_description'):
+            metadata_path = folder / 'dataset-metadata.json'
+            metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+            metadata['description'] = self.config['dataset_description'] + '\n\nSnapshot: ' + manifest['snapshot_id']
+            write_json(metadata_path, metadata)
         started = self.clock()
         timeout = (timeout_minutes if timeout_minutes is not None else self.config.get('upload_timeout_minutes', 90)) * 60
         last_error = None

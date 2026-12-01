@@ -1,0 +1,23 @@
+{
+  "owner": "YOUR_USERNAME",
+  "dataset_prefix": "exit-trec-covid-retrieval",
+  "public": true,
+  "root": "/kaggle/working/trec-covid-retrieval",
+  "audit": "/kaggle/working/trec-covid-audit",
+  "checkpoint_input": null,
+  "dataset": "BeIR/trec-covid",
+  "dataset_revision": null,
+  "model": "facebook/contriever-msmarco",
+  "model_revision": null,
+  "max_length": 512,
+  "batch_size": 32,
+  "shard_size": 4096,
+  "device": "cuda:0",
+  "threads": 4,
+  "limit": null,
+  "checkpoint_minutes": 30,
+  "time_budget_minutes": 600,
+  "upload_timeout_minutes": 90,
+  "api_check_timeout_minutes": 10,
+  "license": "CC-BY-SA-4.0"
+}

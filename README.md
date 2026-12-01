@@ -4,6 +4,11 @@ For Contriever-MSMARCO retrieval with precomputed Wikipedia embeddings, resumabl
 FAISS PQ preparation, SQLite storage, and Kaggle workflows, see
 [the retrieval guide](retrieval/README.md).
 
+For COVID-QA experiments over TREC-COVID, start with the CPU-only
+[corpus audit notebook](notebooks/kaggle_trec_covid_audit.ipynb), then use the
+[TREC-COVID preparation guide](retrieval/TREC_COVID.md) to generate embeddings,
+build a Flat FAISS index, and publish resumable public Kaggle Datasets.
+
 [![arXiv](https://img.shields.io/badge/arXiv-2412.12559-b31b1b.svg)](https://arxiv.org/abs/2412.12559)
 
 Official implementation of **EXIT: Context-Aware Extractive Compression for
