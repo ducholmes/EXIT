@@ -1,0 +1,11 @@
+# Linux x86_64, CUDA 12 driver, Python 3.10-3.13 (including Kaggle Python 3.13).
+# Community GPU wheels: https://pypi.org/project/faiss-gpu-cu12/
+# Do not combine with requirements-retrieval.txt, which installs faiss-cpu.
+# Keep Kaggle's existing CUDA-enabled PyTorch; verify with the notebook preflight.
+faiss-gpu-cu12==1.14.1.post1
+numpy>=1.26,<3
+transformers>=4.36,<5
+datasets>=2.14.7
+huggingface-hub>=0.20
+tqdm>=4.66
+psutil>=5.9

@@ -211,18 +211,22 @@ or OOM are errors; there is no automatic CPU fallback or float16 conversion.
 `--faiss-gpus 0`. To run entirely on CPU, explicitly pass
 `--faiss-device cpu --retriever-device cpu`.
 
-Use a separate Linux environment (do not install faiss-cpu in it):
+Use `requirements-retrieval-gpu.txt` on Linux x86_64 with Kaggle's CUDA-enabled
+PyTorch. This pins the community `faiss-gpu-cu12` wheel (including Python 3.13
+support), rather than the official Conda distribution. Do not install
+`requirements-retrieval.txt` into the same environment: it installs faiss-cpu.
 
 ```bash
-conda env create -f configs/retrieval_gpu_environment.yml
-conda run -n exit-retrieval-gpu python -c "import torch, faiss; from retrieval.gpu import preflight; preflight('cuda', (0, 1)); print(torch.version.cuda, faiss.__version__)"
-conda run -n exit-retrieval-gpu python -m retrieval.run benchmark --artifact /path/old-artifact --index-dir /path/new-shards --input questions.jsonl --output outputs/gpu-benchmark.json
+python -m pip uninstall -y faiss-cpu faiss-gpu faiss-gpu-cu11 faiss-cuda
+python -m pip install -r requirements-retrieval-gpu.txt
+python -c "import torch, faiss; from retrieval.gpu import preflight; preflight('cuda', (0, 1)); print(torch.version.cuda, faiss.__version__)"
+python -m retrieval.run benchmark --artifact /path/old-artifact --index-dir /path/new-shards --input questions.jsonl --output outputs/gpu-benchmark.json
 ```
 
-The pinned environment is a reproducible starting configuration, not a verified
-installation on every Kaggle image. The notebook's `RETRIEVAL_PYTHON` can point to
-that environment's interpreter; prepare/reader environments remain separate.
-Verify the host driver, FAISS CUDA APIs and PyTorch device visibility before use.
+The notebook installs with `RETRIEVAL_PYTHON = sys.executable`, so pip and
+retrieval use the same interpreter. PyTorch is supplied by the Kaggle runtime;
+the GPU preflight verifies actual compatibility. Package details:
+https://pypi.org/project/faiss-gpu-cu12/
 
 Benchmark searches shard 00 on CPU and GPU with the same up-to-1,000 encoded
 questions and search batch size 256. It reports load/transfer/search/total times,
