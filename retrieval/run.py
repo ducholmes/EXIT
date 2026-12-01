@@ -11,6 +11,9 @@ from .storage import digest, write_json
 
 def export_records(retriever, source, output, top_k=20, batch_size=16, deadline=lambda: False):
     """Batch files are the commit log; a final JSONL is assembled atomically."""
+    from .sharded import ShardedRetriever, export_sharded
+    if isinstance(retriever, ShardedRetriever):
+        return export_sharded(retriever, source, output, top_k, batch_size, deadline)
     source, output = Path(source), Path(output)
     folder = output.with_name(output.name + '.batches')
     folder.mkdir(parents=True, exist_ok=True)
@@ -67,14 +70,20 @@ def export_records(retriever, source, output, top_k=20, batch_size=16, deadline=
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['query', 'export'])
+    parser.add_argument('mode', choices=['query', 'export', 'validate', 'benchmark'])
     parser.add_argument('--artifact', type=Path, required=True)
+    parser.add_argument('--index-dir', type=Path, help='Directory of index_XX.faiss / index_meta_XX.faiss pairs')
+    parser.add_argument('--validation-report', type=Path, default=Path('outputs/shard-validation.json'))
     parser.add_argument('--query')
     parser.add_argument('--input', type=Path)
     parser.add_argument('--output', type=Path, default=Path('outputs/retrieved.jsonl'))
     parser.add_argument('--top-k', type=int, default=20)
     parser.add_argument('--batch-size', type=int, default=16)
-    parser.add_argument('--retriever-device')
+    parser.add_argument('--retriever-device', default='cuda:0')
+    parser.add_argument('--faiss-device', choices=['cuda', 'cpu'], default='cuda')
+    parser.add_argument('--faiss-gpus', default='0,1')
+    parser.add_argument('--benchmark-limit', type=int, default=1000)
+    parser.add_argument('--search-batch-size', type=int, default=256)
     parser.add_argument('--exit-device', default=None)
     parser.add_argument('--reader-backend', choices=['gemini', 'transformers'], default='gemini')
     parser.add_argument('--reader-model', default='meta-llama/Llama-3.1-8B-Instruct')
@@ -89,9 +98,31 @@ def main():
         parser.error('--input required')
     if args.mode == 'query' and not args.query:
         parser.error('--query required')
-    started = time.monotonic()
-    retriever = ContrieverRetriever(args.artifact, args.retriever_device)
+    if args.mode == 'validate' and not args.index_dir:
+        parser.error('validate requires --index-dir')
     try:
+        gpus = tuple(int(x) for x in args.faiss_gpus.split(','))
+    except ValueError:
+        parser.error('--faiss-gpus must be comma-separated GPU IDs')
+    if args.mode == 'benchmark':
+        if not args.index_dir or not args.input:
+            parser.error('benchmark requires --index-dir and --input')
+        from .benchmark import benchmark
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        benchmark(args, gpus)
+        return
+    started = time.monotonic()
+    if args.index_dir or args.faiss_device == 'cuda':
+        from .sharded import ShardedRetriever
+        retriever = ShardedRetriever(args.artifact, args.index_dir, args.validation_report, args.retriever_device,
+                                     faiss_device='cpu' if args.mode == 'validate' else args.faiss_device,
+                                     faiss_gpus=gpus, single=not args.index_dir)
+    else:
+        retriever = ContrieverRetriever(args.artifact, args.retriever_device, faiss_device="cpu")
+    try:
+        if args.mode == 'validate':
+            print(f'Mapping validation passed: {args.validation_report}')
+            return
         args.output.parent.mkdir(parents=True, exist_ok=True)
         if args.mode == 'export':
             complete = export_records(retriever, args.input, args.output, args.top_k, args.batch_size,

@@ -151,7 +151,7 @@ def test_retriever_fake_encoder(tmp_path):
     class Encoder:
         def encode(self, queries):
             return np.repeat(vectors[:1], len(queries), axis=0)
-    retriever = ContrieverRetriever(tmp_path, encoder=Encoder())
+    retriever = ContrieverRetriever(tmp_path, encoder=Encoder(), faiss_device="cpu")
     assert retriever.retrieve('question', 1)[0].doc_id == '0'
     assert retriever.retrieve_batch([]) == []
     with pytest.raises(ValueError):

@@ -160,6 +160,90 @@ Restore verifies hashes and searches parts recursively. Use a dedicated parts di
 
 The final artifact contains `corpus.sqlite`, `index.faiss`, `index_meta.faiss`, `manifest.json`. Package it similarly, or attach these unpacked files as a Kaggle Dataset. Inference can then read them directly from Input, without keeping raw embeddings or rebuilding PQ. Hashes are local fingerprints, not publisher-provided authenticity checks.
 
+### Retrieval from separate FAISS shards
+
+Keep the old artifact's `corpus.sqlite` and `manifest.json`, and pass a separate
+`--index-dir` containing contiguous pairs `index_00.faiss` / `index_meta_00.faiss`,
+`index_01.faiss` / `index_meta_01.faiss`, etc. Use the mapping supplied with each
+new shard. Mapping files are Python pickles: only load trusted artifacts.
+
+```bash
+python -m retrieval.run validate --artifact /path/old-artifact --index-dir /path/new-shards --validation-report outputs/shard-validation.json
+python -m retrieval.run export --artifact /path/old-artifact --index-dir /path/new-shards --validation-report outputs/shard-validation.json --input questions.jsonl --output outputs/retrieved.jsonl --top-k 20 --batch-size 16
+```
+
+Preflight checks every mapping ID against SQLite, rejects duplicates across all
+shards, and requires complete corpus coverage. It checks dimensions, trained
+state, positional mappings and inner-product metric. It does not prove embedding
+provenance: the new shards must use the same embeddings/encoder and corpus as
+the old artifact. Old index hashes and vector counts are not used for new shards.
+SHA-256 hashes of the actual shard, mapping, corpus and manifest files identify
+the validation report and resume state. Every invocation reads these files to
+hash them; a matching report avoids repeating the full mapping audit.
+
+Export encodes questions once in batches, releases the encoder, then searches
+two GPU workers across all question batches. GPU 0 handles shards 00/02/04;
+GPU 1 handles 01/03/05. Each worker holds one shard at a time. Each shard contributes Top-K;
+the global Top-K is selected by descending score, then shard/position for ties.
+IVF/PQ search settings remain as serialized; approximate search is not guaranteed
+to equal a separately built monolithic index. Candidate IDs are resolved through
+the shared SQLite corpus only after merging.
+
+Host RAM must accommodate two shards during concurrent loading plus mappings and
+search buffers. Each GPU must fit one shard in float32 plus temporary resources.
+No full index copy is made in working storage. Disk-backed validation state and
+`<output>.shards/` search checkpoints use the writable output location. Encoder
+vectors are cached separately in `.query-embeddings/` beside the output, keyed by
+input, encoder and encoding batch size, and reused by a new output/backend.
+Keep both folders to resume; changing inputs or configuration is rejected.
+The final JSONL is replaced atomically only when complete. A time budget is
+checked between batches (hashing/validation and a single load/search can exceed
+it); rerun the identical command after `Checkpoint saved`. Query mode also accepts
+`--index-dir` and uses the same GPU workers for each call. Without `--index-dir`,
+a single index uses the first selected GPU. CPU search requires explicit selection.
+
+### GPU environment, preflight and benchmark
+
+Retrieval defaults to `--faiss-device cuda --faiss-gpus 0,1` and encoder
+`--retriever-device cuda:0`. Missing GPU APIs/devices, unsupported index conversion
+or OOM are errors; there is no automatic CPU fallback or float16 conversion.
+`validate` remains CPU-only and does not load an encoder. Use one GPU with
+`--faiss-gpus 0`. To run entirely on CPU, explicitly pass
+`--faiss-device cpu --retriever-device cpu`.
+
+Use a separate Linux environment (do not install faiss-cpu in it):
+
+```bash
+conda env create -f configs/retrieval_gpu_environment.yml
+conda run -n exit-retrieval-gpu python -c "import torch, faiss; from retrieval.gpu import preflight; preflight('cuda', (0, 1)); print(torch.version.cuda, faiss.__version__)"
+conda run -n exit-retrieval-gpu python -m retrieval.run benchmark --artifact /path/old-artifact --index-dir /path/new-shards --input questions.jsonl --output outputs/gpu-benchmark.json
+```
+
+The pinned environment is a reproducible starting configuration, not a verified
+installation on every Kaggle image. The notebook's `RETRIEVAL_PYTHON` can point to
+that environment's interpreter; prepare/reader environments remain separate.
+Verify the host driver, FAISS CUDA APIs and PyTorch device visibility before use.
+
+Benchmark searches shard 00 on CPU and GPU with the same up-to-1,000 encoded
+questions and search batch size 256. It reports load/transfer/search/total times,
+ranked-ID agreement, overlap and common-ID score errors. It then pilots the first
+two shards concurrently (one per GPU) using those same query vectors. Review the
+report before full export; approximate indexes, floating-point differences and
+ties can change ranking. No fixed speedup is assumed.
+
+GPU workers use spawn and separate FAISS resources; paths/configuration, rather
+than index objects, cross the process boundary. Checkpoints are atomic per batch.
+Failures stop sibling workers; deadlines are checked between batches and the
+coordinator stops workers without publishing an incomplete final JSONL. Logs
+identify GPU/shard/batch. `worker-memory.json` in the search checkpoint folder
+records sampled combined worker RSS and GPU memory (once per second, including
+other GPU processes). Sampling may miss brief peaks; unavailable telemetry is
+reported as null/empty. Benchmark includes this memory report in its JSON.
+
+Changing search backend or GPU selection rejects old search checkpoints. Use a
+new output filename; the sibling `.query-embeddings/` cache is reusable. Legacy
+CPU checkpoints from before this change require a fresh output as well.
+
 ## Query and export
 
 ```bash
@@ -170,7 +254,7 @@ python -m retrieval.run export --artifact /kaggle/input/exit-retrieval --input /
 
 Gemini uses `configs/gemini_api.json`; supply credentials with Kaggle Secrets as described by the existing reader. Local readers use `--reader-backend transformers`; their VRAM requirements need separate validation. No automatic multi-GPU model distribution is added. Contriever defaults to CUDA 0; EXIT uses CUDA 1 when available. Existing EXIT timing fields are unchanged; `pipeline_total_time` includes retrieval and inference but excludes model initialization.
 
-Export accepts JSON/JSONL with `question` and an `answers` list. It preserves other fields and adds `ctxs` with `id/title/text/score`, compatible with `reproduce.py`. Preserve the output `.batches/` directory and its config across sessions, then restore it beside the output path to resume. Changing input, artifact, top-k or batch size requires a fresh output.
+Export accepts JSON/JSONL with `question` and an `answers` list. It preserves other fields and adds `ctxs` with `id/title/text/score`, compatible with `reproduce.py`. Preserve `.shards/` and `.query-embeddings/` for the GPU/sharded path; the explicitly selected legacy single-index CPU path uses `.batches/`. Changing input, artifact, top-k or batch size requires a fresh output.
 
 ```python
 from retrieval.runtime import ContrieverRetriever

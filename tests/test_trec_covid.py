@@ -181,7 +181,7 @@ def test_resume_flat_and_runtime_roundtrip(tmp_path):
     root = Path(config['root'])
     manifest = tc.verify_artifact(root)
     assert manifest['model_revision'] == 'model-sha' and manifest['index'] == 'IndexFlatIP'
-    retriever = ContrieverRetriever(root / 'artifact', encoder=encoder)
+    retriever = ContrieverRetriever(root / 'artifact', encoder=encoder, faiss_device="cpu")
     try:
         query = 'Alpha first body'
         hits = retriever.retrieve(query, 3)
