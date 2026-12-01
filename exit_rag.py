@@ -57,6 +57,8 @@ class ExitRAG:
         gemini_timeout_seconds: int = 300,
         gemini_max_attempts: int = 3,
         use_reader: bool = True,
+        compression_compute_dtype: str = "auto",
+        reader_dtype: str = "auto",
     ) -> None:
         """Load the optional paper compressor and downstream reader.
 
@@ -77,6 +79,8 @@ class ExitRAG:
             raise ValueError("max_new_tokens must be at least 1")
         if reader_backend not in ("transformers", "gemini"):
             raise ValueError("reader_backend must be 'transformers' or 'gemini'")
+        if reader_dtype not in ("auto", "float16", "float32", "bfloat16"):
+            raise ValueError("reader_dtype must be auto, float16, float32 or bfloat16")
 
         self.use_compressor = use_compressor
         self.use_reader = use_reader
@@ -97,6 +101,7 @@ class ExitRAG:
                 batch_size=batch_size,
                 threshold=threshold,
                 load_in_4bit=load_compressor_in_4bit,
+                compute_dtype=compression_compute_dtype,
             )
         else:
             print("Loading reader without EXIT compression...")
@@ -136,7 +141,9 @@ class ExitRAG:
                 "device_map": "auto" if device is None else {"": device},
                 "revision": reader_revision,
             }
-            if device is None or not str(device).startswith("cpu"):
+            if reader_dtype != "auto":
+                reader_kwargs["torch_dtype"] = getattr(torch, reader_dtype)
+            elif device is None or not str(device).startswith("cpu"):
                 reader_kwargs["torch_dtype"] = torch.float16
             self.reader = AutoModelForCausalLM.from_pretrained(
                 reader_model,

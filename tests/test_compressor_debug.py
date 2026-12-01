@@ -68,6 +68,7 @@ class FakeCompressor(COMPRESSOR.EXITCompressor):
     forwards = 0
 
     def __init__(self, **kwargs):
+        self.compute_dtype = kwargs.get("compute_dtype", "float32")
         self.threshold = kwargs.get("threshold", 0.5)
         self.batch_size = kwargs.get("batch_size", 2)
         self.sentence_splitter = lambda text: text.split(".")
@@ -238,6 +239,67 @@ class DebugTests(unittest.TestCase):
 
 
 # Actual tensor math is exercised when torch is installed, without loading weights.
+
+class PrecisionTests(unittest.TestCase):
+    def build(self, dtype="auto", quantized=False):
+        from unittest.mock import Mock
+        cuda = types.SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None)
+        torch = types.SimpleNamespace(Tensor=object, float16="fp16", float32="fp32",
+                                      bfloat16="bf16", cuda=cuda, autocast=Mock())
+        tokenizer = types.SimpleNamespace(pad_token_id=0, model_max_length=512,
+                                          encode=lambda *a, **kw: [1])
+        model = types.SimpleNamespace(config=types.SimpleNamespace(max_position_embeddings=512),
+                                      parameters=lambda: iter([types.SimpleNamespace(device=types.SimpleNamespace(type="cuda"))]),
+                                      eval=lambda: None)
+        loader = Mock(return_value=model)
+        transformers = types.SimpleNamespace(
+            AutoModelForCausalLM=types.SimpleNamespace(from_pretrained=loader),
+            AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer),
+            BitsAndBytesConfig=lambda **kw: kw)
+        module = load_module("compressors.baselines.exit.precision_compressor", "compressors/baselines/exit/compressor.py",
+                             {**DEPENDENCIES, "torch": torch, "transformers": transformers})
+        compressor = module.EXITCompressor(checkpoint=None, load_in_4bit=quantized,
+                                            compute_dtype=dtype, sentence_splitter=lambda x: [x])
+        return compressor, loader.call_args.kwargs, torch
+
+    def test_reader_dtype(self):
+        from unittest.mock import Mock
+        for requested, device, expected in [("float32", None, "fp32"), ("float16", None, "fp16"),
+                                             ("bfloat16", None, "bf16"), ("auto", None, "fp16"),
+                                             ("auto", "cpu", None)]:
+            with self.subTest(dtype=requested, device=device):
+                torch = types.SimpleNamespace(float16="fp16", float32="fp32", bfloat16="bf16")
+                model = types.SimpleNamespace(eval=lambda: None,
+                    parameters=lambda: iter([types.SimpleNamespace(device="cpu")]))
+                loader = Mock(return_value=model)
+                tokenizer = types.SimpleNamespace(pad_token_id=0)
+                transformers = types.SimpleNamespace(
+                    AutoModelForCausalLM=types.SimpleNamespace(from_pretrained=loader),
+                    AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer))
+                module = load_module("reader_precision_rag", "exit_rag.py",
+                                     {**DEPENDENCIES, "torch": torch, "transformers": transformers})
+                module.ExitRAG(use_compressor=False, reader_dtype=requested, device=device)
+                self.assertEqual(loader.call_args.kwargs.get("torch_dtype"), expected)
+
+    def test_fp32_weights_without_quantization(self):
+        compressor, kwargs, torch = self.build("float32")
+        self.assertEqual(kwargs["torch_dtype"], "fp32")
+        self.assertNotIn("quantization_config", kwargs)
+        compressor._autocast_context()
+        torch.autocast.assert_called_once_with(device_type="cuda", enabled=False)
+
+    def test_quantized_compute_dtype_and_default(self):
+        for requested, expected in [("float32", "fp32"), ("auto", "fp16"), ("bfloat16", "bf16")]:
+            with self.subTest(requested=requested):
+                compressor, kwargs, torch = self.build(requested, True)
+                self.assertEqual(kwargs["quantization_config"]["bnb_4bit_compute_dtype"], expected)
+                self.assertEqual(compressor.compute_dtype, expected)
+
+    def test_invalid_dtype(self):
+        with self.assertRaisesRegex(ValueError, "compute_dtype"):
+            self.build("invalid")
+
+
 try:
     import torch as REAL_TORCH
 except ImportError:

@@ -214,6 +214,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--compression-base-model", default="google/gemma-2b-it")
     parser.add_argument("--compression-model", default="doubleyyh/exit-gemma-2b")
     parser.add_argument("--reader-model", default="meta-llama/Llama-3.1-8B-Instruct")
+    parser.add_argument("--reader-dtype", choices=["auto", "float16", "float32", "bfloat16"], default="auto",
+                        help="Transformers reader weight dtype; auto preserves FP16 on GPU")
     parser.add_argument(
         "--reader-backend", choices=("transformers", "gemini"), default="transformers"
     )
@@ -236,6 +238,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device")
     parser.add_argument("--cache-dir", default="./cache")
     parser.add_argument("--no-4bit", action="store_true")
+    parser.add_argument("--compression-compute-dtype", choices=["auto", "float16", "float32", "bfloat16"], default="auto",
+                        help="EXIT compute dtype and non-quantized weight dtype; auto uses FP16 on GPU, FP32 on CPU")
     parser.add_argument("--compressor-only", action="store_true",
                         help="Only compress; do not load or invoke the reader")
     parser.add_argument("--debug-compressor", action="store_true",
@@ -351,6 +355,7 @@ def main() -> None:
         "latency_repeats": args.latency_repeats,
         "reader_backend": args.reader_backend,
         "reader_model": gemini_model if args.reader_backend == "gemini" else args.reader_model,
+        "reader_dtype": args.reader_dtype if args.reader_backend == "transformers" and not args.compressor_only else None,
         "gemini_project_id": gemini_project_id,
         "max_new_tokens": args.max_new_tokens,
         "limit": args.limit,
@@ -362,6 +367,7 @@ def main() -> None:
         run_fingerprint["compressor_only"] = True
     if args.compressor_only or args.debug_compressor:
         run_fingerprint["compression_settings"] = {
+            "compute_dtype": args.compression_compute_dtype,
             "load_in_4bit": not args.no_4bit, "device": args.device,
             "base_revision": args.compression_base_revision,
             "adapter_revision": args.compression_revision,
@@ -405,6 +411,7 @@ def main() -> None:
         compression_base_model=args.compression_base_model,
         compression_model=args.compression_model,
         reader_model=args.reader_model,
+        reader_dtype=args.reader_dtype,
         device=args.device,
         batch_size=args.batch_size,
         threshold=args.threshold,
@@ -413,6 +420,7 @@ def main() -> None:
         compression_revision=args.compression_revision,
         reader_revision=args.reader_revision,
         load_compressor_in_4bit=not args.no_4bit,
+        compression_compute_dtype=args.compression_compute_dtype,
         max_new_tokens=args.max_new_tokens,
         use_compressor=not args.no_compressor,
         use_reader=not args.compressor_only,
@@ -436,7 +444,7 @@ def main() -> None:
             },
             "precision": {
                 "weights": "4bit_nf4_double_quant" if not args.no_4bit else str(next(rag.compressor.model.parameters()).dtype),
-                "compute": "float16" if rag.compressor.device.type == "cuda" else "float32",
+                "compute": str(rag.compressor.compute_dtype).removeprefix("torch."),
                 "label_softmax": "float32",
             },
             "torch": torch.__version__, "cuda_runtime": torch.version.cuda,
@@ -665,6 +673,13 @@ def main() -> None:
                 else None
             ),
             "compressor_4bit": not args.no_4bit if rag.use_compressor else None,
+            "reader_dtype": (
+                str(next(rag.reader.parameters()).dtype).removeprefix("torch.")
+                if args.reader_backend == "transformers" and rag.use_reader else None
+            ),
+            "compressor_compute_dtype": (
+                str(rag.compressor.compute_dtype).removeprefix("torch.") if rag.use_compressor else None
+            ),
             "gemini_quota": (
                 {
                     "configured": {

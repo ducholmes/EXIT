@@ -44,6 +44,7 @@ class EXITCompressor(BaseCompressor):
         max_input_tokens: Optional[int] = None,
         label_mass_warning_threshold: float = 0.5,
         sentence_splitter: Optional[Callable[[str], Iterable[str]]] = None,
+        compute_dtype: str = "auto",
     ) -> None:
         """Load the released EXIT classifier.
 
@@ -61,6 +62,8 @@ class EXITCompressor(BaseCompressor):
             label_mass_warning_threshold: Warn if the unnormalized next-token
                 probability assigned to the Yes/No label space is below this value.
             sentence_splitter: Optional deterministic splitter for integration/tests.
+            compute_dtype: auto, float16, float32 or bfloat16. Also controls
+                non-quantized weights; float32 disables CUDA autocast.
         """
 
         if batch_size < 1:
@@ -73,6 +76,11 @@ class EXITCompressor(BaseCompressor):
         cpu_runtime = cpu_requested or (
             device is None and not torch.cuda.is_available()
         )
+        dtype_map = {"float16": torch.float16, "float32": torch.float32,
+                     "bfloat16": torch.bfloat16}
+        if compute_dtype not in ("auto", *dtype_map):
+            raise ValueError("compute_dtype must be auto, float16, float32 or bfloat16")
+        self.compute_dtype = (torch.float32 if cpu_runtime else torch.float16) if compute_dtype == "auto" else dtype_map[compute_dtype]
         if load_in_4bit and (cpu_requested or not torch.cuda.is_available()):
             raise RuntimeError(
                 "4-bit EXIT inference requires a CUDA device. Set load_in_4bit=False "
@@ -95,7 +103,7 @@ class EXITCompressor(BaseCompressor):
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.tokenizer.padding_side = "left"
 
-        model_dtype = torch.float32 if cpu_runtime else torch.float16
+        model_dtype = self.compute_dtype
         model_kwargs = {
             "cache_dir": cache_dir,
             "device_map": "auto" if device is None else {"": device},
@@ -105,7 +113,7 @@ class EXITCompressor(BaseCompressor):
         if load_in_4bit:
             model_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_compute_dtype=self.compute_dtype,
                 bnb_4bit_quant_type="nf4",
                 bnb_4bit_use_double_quant=True,
             )
@@ -190,7 +198,9 @@ class EXITCompressor(BaseCompressor):
 
     def _autocast_context(self):
         if self.device.type == "cuda":
-            return torch.autocast(device_type="cuda", dtype=torch.float16)
+            if self.compute_dtype == torch.float32:
+                return torch.autocast(device_type="cuda", enabled=False)
+            return torch.autocast(device_type="cuda", dtype=self.compute_dtype)
         return nullcontext()
 
     def _predict_batch(

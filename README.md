@@ -119,6 +119,18 @@ is:
 | Corpus | December 2018 Wikipedia dump |
 | Retrieval depths | Top-5 and Top-20 |
 | Compressor | Gemma-2B-it + EXIT adapter, 4-bit/float16 |
+
+EXIT precision is configurable through `--compression-compute-dtype`
+(`auto`, `float16`, `float32`, `bfloat16`). `auto` preserves FP16 on GPU and
+FP32 on CPU. To run unquantized EXIT with FP32 weights and compute, use
+`--no-4bit --compression-compute-dtype float32`; CUDA FP16 autocast is disabled
+in this mode. This does not change the reader dtype. Use a new output filename
+when changing precision because resume fingerprints include this setting.
+
+The Transformers reader has a separate `--reader-dtype` option with the same
+choices. Use `--reader-dtype float32` for unquantized FP32 reader weights;
+`auto` preserves the existing FP16 GPU default. This option does not affect
+Gemini or the compressor. Choose a new output when changing reader precision.
 | Threshold | 0.5 |
 | Readers | Llama-3.1-8B-Instruct and Llama-3.1-70B-Instruct |
 | Splits | NQ dev, TriviaQA test, HotpotQA dev, 2WikiMultiHopQA dev |
