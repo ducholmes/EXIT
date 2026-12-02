@@ -207,3 +207,57 @@ def test_reader_rejects_offload(monkeypatch, placement):
     with pytest.raises(RuntimeError, match='offload detected'):
         RAG.ExitRAG(use_compressor=False, reader_max_memory={0: 123, 1: 456}, reader_require_gpu=True)
     assert loader.call_args.kwargs['max_memory'] == {0: 123, 1: 456}
+
+
+def test_parallel_readers_partition_and_reuse_checkpoints(setup):
+    args, examples, root = setup
+    original_fingerprint = staged.fingerprint(args)
+    for slot in [0, 1]:
+        compress(args, examples, slot)
+    args.reader_mode = 'parallel'
+    assert staged.fingerprint(args) == original_fingerprint  # placement does not invalidate contexts/results
+    args.worker_slot = 0
+    read(args, examples)
+    assert FakeRAG.read == [('q0', ''), ('q2', '  exact context\n\n')]
+    args.worker_slot = 1
+    read(args, examples)
+    assert FakeRAG.read[2:] == [('q1', '  exact context\n\n'), ('q3', '  exact context\n\n')]
+    assert all(c['reader_require_gpu'] is False for c in FakeRAG.configurations if 'reader_dtype' in c)
+    assert len(staged.read_records(root / 'reader', examples, 'read')) == 4
+    count = len(FakeRAG.configurations)
+    args.reader_mode = 'sharded'
+    read(args, examples)
+    assert len(FakeRAG.configurations) == count
+
+
+def test_parallel_reader_launch_visibility(setup, monkeypatch):
+    args, examples, root = setup
+    args.reader_mode = 'parallel'
+    captured = []
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '3,7')
+    monkeypatch.setitem(sys.modules, 'psutil', SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(available=8 * 1024**3)))
+    monkeypatch.setattr(staged, 'run_processes', lambda commands: captured.extend(commands))
+    staged.launch_stage(args, 'read')
+    assert [env['CUDA_VISIBLE_DEVICES'] for _, env in captured] == ['3', '7']
+    assert [cmd[-1] for cmd, _ in captured] == ['0', '1']
+    execution = json.loads((root / 'reader-execution.json').read_text())
+    assert execution['cpu_offload_allowed'] is True
+    assert execution['cpu_bytes_per_worker'] > 0
+
+
+def test_parallel_cpu_budget_forwarded(setup, monkeypatch):
+    from test_compressor_debug import RAG
+    args, examples, root = setup
+    for slot in [0, 1]:
+        compress(args, examples, slot)
+    args.reader_mode, args.worker, args.worker_slot = 'parallel', 'read', 0
+    staged.write_json(root / 'reader-execution.json', {'cpu_bytes_per_worker': 123456})
+    monkeypatch.setattr(RAG, 'ExitRAG', FakeRAG)
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(cuda=SimpleNamespace(
+        is_available=lambda: True, device_count=lambda: 1, mem_get_info=lambda i: (1000000, 2000000))))
+    staged.worker(args, examples)
+    settings = FakeRAG.configurations[-1]
+    assert settings['reader_max_memory'] == {0: 850000, 'cpu': 123456}
+    assert settings['reader_require_gpu'] is False
+    assert settings['reader_dtype'] == 'float16'

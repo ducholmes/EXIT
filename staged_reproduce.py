@@ -1,4 +1,4 @@
-"""Two-stage resumable EXIT: parallel compression, then GPU-only reader.
+"""Two-stage resumable EXIT: parallel compression, then configurable readers.
 
 The coordinator never loads models. Every model lives in a subprocess; process
 exit is the memory barrier between stages. Checkpoints are atomic per question.
@@ -34,6 +34,9 @@ def parse_args(argv=None):
     p.add_argument('--reader-revision')
     p.add_argument('--compression-compute-dtype', choices=['float32', 'float16', 'bfloat16'], default='float32')
     p.add_argument('--reader-dtype', choices=['float32', 'float16', 'bfloat16'], default='float16')
+    p.add_argument('--reader-mode', choices=['sharded', 'parallel'], default='sharded',
+                   help='sharded: one GPU-only reader across GPUs; parallel: one reader per GPU with CPU offload')
+    p.add_argument('--reader-gpu-memory-fraction', type=float, default=.85)
     quant = p.add_mutually_exclusive_group()
     quant.add_argument('--load-in-4bit', action='store_true')
     quant.add_argument('--no-4bit', action='store_false', dest='load_in_4bit')
@@ -59,6 +62,8 @@ def parse_args(argv=None):
         p.error('Batch size, token limit, repeats and optional question limit must be positive')
     if not 0 <= args.threshold <= 1:
         p.error('threshold must be between 0 and 1')
+    if not 0 < args.reader_gpu_memory_fraction < 1:
+        p.error('reader GPU memory fraction must be between 0 and 1')
     return args
 
 
@@ -198,9 +203,16 @@ def worker(args, examples, rag_factory=None):
     else:
         if len(compressed) != len(examples):
             raise ValueError('Compression incomplete; reader must not start')
-        pending = [i for i in range(len(examples)) if i not in complete]
+        pending = [i for i in range(len(examples)) if i not in complete and (
+            args.reader_mode != 'parallel' or i % len(args.gpu_ids) == args.worker_slot)]
     if not pending:
+        print(f'{args.worker} worker {args.worker_slot}: all assigned questions already complete', flush=True)
         return
+    assigned = (sum(i % len(args.gpu_ids) == args.worker_slot for i in range(len(examples)))
+                if args.worker == 'compress' or args.reader_mode == 'parallel' else len(examples))
+    resumed = assigned - len(pending)
+    print(f'{args.worker} worker {args.worker_slot}: resumed {resumed}/{assigned}; '
+          f'remaining {len(pending)}', flush=True)
     if rag_factory is None and not torch.cuda.is_available():
         raise RuntimeError('CUDA is required for staged inference; no CPU fallback')
     shared = {'cache_dir': args.cache_dir, 'max_new_tokens': args.max_new_tokens}
@@ -211,20 +223,28 @@ def worker(args, examples, rag_factory=None):
                       load_compressor_in_4bit=args.load_in_4bit, device='cuda:0',
                       batch_size=args.batch_size, threshold=args.threshold, use_reader=False, **shared)
     else:
-        if rag_factory is None and torch.cuda.device_count() != len(args.gpu_ids):
+        parallel = args.reader_mode == 'parallel'
+        visible_count = 1 if parallel else len(args.gpu_ids)
+        if rag_factory is None and torch.cuda.device_count() != visible_count:
             raise RuntimeError('Reader cannot see every requested GPU')
-        budget = {i: int(torch.cuda.mem_get_info(i)[0] * .85) for i in range(len(args.gpu_ids))} if rag_factory is None else {}
+        budget = {i: int(torch.cuda.mem_get_info(i)[0] * args.reader_gpu_memory_fraction)
+                  for i in range(visible_count)} if rag_factory is None else {}
+        if parallel and rag_factory is None:
+            execution = json.loads((root / 'reader-execution.json').read_text(encoding='utf-8'))
+            budget['cpu'] = execution['cpu_bytes_per_worker']
         rag = factory(use_compressor=False, reader_model=args.reader_model, reader_revision=args.reader_revision,
-                      reader_dtype=args.reader_dtype, reader_max_memory=budget, reader_require_gpu=True,
+                      reader_dtype=args.reader_dtype, reader_max_memory=budget, reader_require_gpu=not parallel,
                       device=None, **shared)
         print('Reader placement:', getattr(rag.reader, 'hf_device_map', {}), flush=True)
-    for index in pending:
+    from retrieval.progress import activity
+    for completed_now, index in enumerate(pending, 1):
         example = examples[index]
         query = get_query(example)
         answers = get_answers(example)
         if args.worker == 'compress':
-            runs = [rag.run_compression(query, get_documents(example, args.top_k), args.threshold)
-                    for _ in range(args.latency_repeats)]
+            with activity(f'compress worker {args.worker_slot}: question index {index}'):
+                runs = [rag.run_compression(query, get_documents(example, args.top_k), args.threshold)
+                        for _ in range(args.latency_repeats)]
             result = runs[0]
             keys = ('compressed_context', 'sentence_selections', 'relevance_scores', 'sentences',
                     'sentence_document_indices', 'sentence_indices', 'original_tokens', 'compressed_tokens')
@@ -235,7 +255,8 @@ def worker(args, examples, rag_factory=None):
             stage = 'compression'
         else:
             record = dict(compressed[index])
-            runs = [rag.generate_answer(query, record['compressed_context']) for _ in range(args.latency_repeats)]
+            with activity(f'reader worker {args.worker_slot}: question index {index}'):
+                runs = [rag.generate_answer(query, record['compressed_context']) for _ in range(args.latency_repeats)]
             answer = runs[0][0]
             em, f1 = score_answer(answer, answers)
             reading = [run[1] for run in runs]
@@ -246,7 +267,8 @@ def worker(args, examples, rag_factory=None):
                           reader_usage=dict(rag.last_reader_usage))
             stage = 'reader'
         write_json(checkpoint(root / stage, index), record)
-        print(f'{args.worker} worker {args.worker_slot}: completed question {index + 1}/{len(examples)}', flush=True)
+        print(f'{args.worker} worker {args.worker_slot}: saved {resumed + completed_now}/{assigned} '
+              f'({100 * (resumed + completed_now) / assigned:.1f}%); global question index={index}', flush=True)
 
 
 def run_processes(commands):
@@ -276,14 +298,27 @@ def run_processes(commands):
 
 def launch_stage(args, stage):
     commands = []
-    base = [sys.executable, '-m', 'staged_reproduce', *args.worker_args]
-    slots = range(len(args.gpu_ids)) if stage == 'compress' else [0]
+    base = [sys.executable, '-m', 'staged_reproduce', *args.worker_args,
+            '--reader-mode', args.reader_mode,
+            '--reader-gpu-memory-fraction', str(args.reader_gpu_memory_fraction)]
+    independent = stage == 'compress' or args.reader_mode == 'parallel'
+    if stage == 'read':
+        cpu_bytes = None
+        if args.reader_mode == 'parallel':
+            import psutil
+            cpu_bytes = int(psutil.virtual_memory().available * .60 / len(args.gpu_ids))
+        write_json(stage_root(args) / 'reader-execution.json', {
+            'mode': args.reader_mode, 'gpus': list(args.gpu_ids),
+            'gpu_memory_fraction': args.reader_gpu_memory_fraction,
+            'cpu_offload_allowed': args.reader_mode == 'parallel',
+            'cpu_bytes_per_worker': cpu_bytes})
+    slots = range(len(args.gpu_ids)) if independent else [0]
     for slot in slots:
         env = os.environ.copy()
         # IDs refer to the parent's visible-device ordering.
         visible = env.get('CUDA_VISIBLE_DEVICES')
         available = visible.split(',') if visible is not None else None
-        selected = [args.gpu_ids[slot]] if stage == 'compress' else args.gpu_ids
+        selected = [args.gpu_ids[slot]] if independent else args.gpu_ids
         try:
             env['CUDA_VISIBLE_DEVICES'] = ','.join(available[i] if available is not None else str(i) for i in selected)
         except IndexError as exc:
@@ -322,6 +357,9 @@ def finalize(args, examples, started, stage_wall=None):
         'latency': {key: latency_summary([r[key]['mean'] for r in ordered])
                     for key in ['compression_latency', 'reading_latency', 'total_latency']},
         'staged': True, 'current_invocation_wall_seconds': elapsed,
+        'requested_reader_mode': args.reader_mode,
+        'reader_execution': (json.loads((root / 'reader-execution.json').read_text(encoding='utf-8'))
+                             if (root / 'reader-execution.json').exists() else None),
         'current_invocation_stage_wall_seconds': stage_wall or {},
         'recorded_successful_invocation_wall_seconds': sum(times),
         'latency_note': 'Summary latency std is across per-question means. Per-question service times '

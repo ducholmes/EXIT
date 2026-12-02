@@ -19,6 +19,7 @@ import re
 import statistics
 import string
 import subprocess
+import time
 import sys
 from uuid import uuid4
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -489,6 +490,13 @@ def main() -> None:
                     record = json.loads(line)
                     records_by_index[int(record["index"])] = record
 
+    from retrieval.progress import activity
+    progress_label = f"{args.output.name} [GPU {os.environ.get('CUDA_VISIBLE_DEVICES', 'auto')}]"
+    print(f"{progress_label}: resumed {len(records_by_index)}/{len(examples)} questions; "
+          f"remaining {len(examples) - len(records_by_index)}", flush=True)
+    progress_started = time.perf_counter()
+    completed_this_session = 0
+
     for index, example in enumerate(examples):
         if index in records_by_index:
             continue
@@ -506,9 +514,11 @@ def main() -> None:
                         query_index=index, query_id=example.get("id", example.get("_id", index)),
                         attempt_id=attempt_id, repeat_index=repeat_index, top_k=args.top_k,
                     )
-                runs.append(run_pipeline(
-                    query, documents, compression_threshold=args.threshold, **debug_options,
-                ))
+                with activity(f"{progress_label}: question {index + 1}/{len(examples)}, "
+                              f"repeat {repeat_index + 1}/{args.latency_repeats}"):
+                    runs.append(run_pipeline(
+                        query, documents, compression_threshold=args.threshold, **debug_options,
+                    ))
         except DailyQuotaReached as exc:
             print(f"Gemini run paused safely: {exc}", file=sys.stderr)
             break
@@ -557,6 +567,14 @@ def main() -> None:
             output_file.flush()
             os.fsync(output_file.fileno())
         records_by_index[index] = record
+        completed_this_session += 1
+        elapsed = time.perf_counter() - progress_started
+        remaining = len(examples) - len(records_by_index)
+        eta = elapsed / completed_this_session * remaining
+        print(f"{progress_label}: saved {len(records_by_index)}/{len(examples)} "
+              f"({100 * len(records_by_index) / len(examples):.1f}%); "
+              f"reader={reading_times[0] or 0:.2f}s; "
+              f"elapsed={elapsed / 60:.1f}min; ETA~{eta / 60:.1f}min", flush=True)
 
     if len(records_by_index) != len(examples):
         print(

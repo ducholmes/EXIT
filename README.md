@@ -165,6 +165,23 @@ Transformers auto placement with CPU offload. Leave `--device` unset for these.
 
 #### EXIT compression stage followed by reader
 
+To use independent readers on the compressed contexts, pass
+`--reader-mode parallel` to `staged_reproduce`. Stage 1 remains parallel EXIT;
+stage 2 launches one reader per GPU on disjoint question indices. Reader dtype
+is preserved (FP16 by default), no reader quantization is introduced, and CPU
+offload is allowed with the same 85% GPU / combined 60% available RAM weight
+placement policy as the baseline. `--reader-gpu-memory-fraction` adjusts the GPU
+budget. Each worker logs its assigned/resumed count, current question and saves.
+
+The notebook explicitly chooses parallel readers. The CLI default remains
+`--reader-mode sharded` for compatibility: one reader across GPUs, GPU-only.
+Switching only reader mode or placement budgets does not invalidate existing
+compression/answer checkpoints, and completed questions are not regenerated.
+Current reader execution settings are saved separately in
+`<output>.stages/reader-execution.json` and reported in the summary; reused answers
+may come from the previous placement. Model/dtype/input changes still reject
+resume. CPU offload can reduce throughput; compare a pilot before full dev.
+
 Use the staged runner when keeping EXIT FP32 and the reader FP16 together causes
 VRAM pressure or leaves compression running on only one GPU:
 
