@@ -161,6 +161,7 @@ class ExitRAG:
                     raise RuntimeError("Reader requires GPU-only placement; CPU/disk offload detected. "
                                        "Use more VRAM or a lower reader dtype.")
             self.reader.eval()
+            print("Reader placement:", getattr(self.reader, "hf_device_map", {}), flush=True)
             self.reader_tokenizer = AutoTokenizer.from_pretrained(
                 reader_model,
                 cache_dir=cache_dir,

@@ -134,6 +134,37 @@ Gemini or the compressor. Choose a new output when changing reader precision.
 
 ### Two-stage EXIT on two T4 GPUs
 
+For the **no-compressor baseline** with an independent unquantized FP16 reader
+on each GPU, use:
+
+```bash
+python -m parallel_reader --input /path/retrieved-top20.jsonl --output outputs/baseline-parallel.jsonl --top-k 5 --gpus 0,1 --limit 100
+```
+
+Remove `--limit` and choose a new output for full dev. Llama-8B FP16 does not fit
+fully within one T4's usable VRAM, so this mode deliberately allows **CPU
+offload**. It does not quantize the reader. Two worker processes each see a
+single GPU and different question subsets. The default weight-placement budget
+is 85% of currently free GPU memory and, combined across active workers, 60% of
+available host RAM. Budgets are not total process-memory caps: activations,
+loading overhead and other packages can still cause OOM. CPU/GPU transfers can
+make this slower than one model split across both GPUs; compare pilot wall time.
+
+Restore the complete `<output>.workers/` directory from Kaggle Input into Working
+to resume with the same command. It contains a semantic manifest, partition
+inputs, per-worker JSONL results and `.progress.json` files. Stored memory budgets
+are reused on resume. Final results are merged by original question index; no
+final JSONL/summary is published until every question has a valid result. GPU
+selection and semantic settings must remain unchanged. Old single-process
+baseline results are not automatically migrated. `parallel_reader` requires
+PyTorch CUDA and psutil; the GPU requirements already include psutil.
+
+The underlying `reproduce.py` also accepts paired
+`--reader-gpu-memory-gib` / `--reader-cpu-memory-gib` budgets for explicit
+Transformers auto placement with CPU offload. Leave `--device` unset for these.
+
+#### EXIT compression stage followed by reader
+
 Use the staged runner when keeping EXIT FP32 and the reader FP16 together causes
 VRAM pressure or leaves compression running on only one GPU:
 

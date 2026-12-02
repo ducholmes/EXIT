@@ -11,6 +11,7 @@ import argparse
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -216,6 +217,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reader-model", default="meta-llama/Llama-3.1-8B-Instruct")
     parser.add_argument("--reader-dtype", choices=["auto", "float16", "float32", "bfloat16"], default="auto",
                         help="Transformers reader weight dtype; auto preserves FP16 on GPU")
+    parser.add_argument("--reader-gpu-memory-gib", type=float, help="Per-visible-GPU weight placement budget; allows CPU offload")
+    parser.add_argument("--reader-cpu-memory-gib", type=float, help="CPU weight placement budget, in GiB")
     parser.add_argument(
         "--reader-backend", choices=("transformers", "gemini"), default="transformers"
     )
@@ -284,6 +287,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    budgets = (args.reader_gpu_memory_gib, args.reader_cpu_memory_gib)
+    if any(value is not None and (not math.isfinite(value) or value <= 0) for value in budgets):
+        raise ValueError('Reader memory budgets must be positive finite GiB values')
+    if any(value is not None for value in budgets) and (
+            not all(value is not None for value in budgets) or args.device is not None or args.reader_backend != 'transformers'):
+        raise ValueError('Set both reader memory budgets, with Transformers and --device unset')
     examples = load_examples(args.input)
     if args.limit is not None:
         examples = examples[: args.limit]
@@ -363,6 +372,8 @@ def main() -> None:
         "compression_model": args.compression_model,
         "batch_size": args.batch_size,
     }
+    if args.reader_gpu_memory_gib is not None:
+        run_fingerprint['reader_memory_gib'] = list(budgets)
     if args.compressor_only:
         run_fingerprint["compressor_only"] = True
     if args.compressor_only or args.debug_compressor:
@@ -407,11 +418,18 @@ def main() -> None:
             raise ValueError("Debug log is missing for this resumed run; choose new output paths")
         debug_writer = CompressorDebugWriter(args.debug_compressor_output)
 
+    reader_memory = None
+    if args.reader_gpu_memory_gib is not None:
+        if not torch.cuda.is_available():
+            raise RuntimeError('GPU reader budget requested but CUDA is unavailable')
+        reader_memory = {i: int(args.reader_gpu_memory_gib * 1024**3) for i in range(torch.cuda.device_count())}
+        reader_memory['cpu'] = int(args.reader_cpu_memory_gib * 1024**3)
     rag = ExitRAG(
         compression_base_model=args.compression_base_model,
         compression_model=args.compression_model,
         reader_model=args.reader_model,
         reader_dtype=args.reader_dtype,
+        reader_max_memory=reader_memory,
         device=args.device,
         batch_size=args.batch_size,
         threshold=args.threshold,
