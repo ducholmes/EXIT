@@ -59,6 +59,8 @@ class ExitRAG:
         use_reader: bool = True,
         compression_compute_dtype: str = "auto",
         reader_dtype: str = "auto",
+        reader_max_memory: Optional[dict] = None,
+        reader_require_gpu: bool = False,
     ) -> None:
         """Load the optional paper compressor and downstream reader.
 
@@ -141,6 +143,8 @@ class ExitRAG:
                 "device_map": "auto" if device is None else {"": device},
                 "revision": reader_revision,
             }
+            if reader_max_memory is not None:
+                reader_kwargs["max_memory"] = reader_max_memory
             if reader_dtype != "auto":
                 reader_kwargs["torch_dtype"] = getattr(torch, reader_dtype)
             elif device is None or not str(device).startswith("cpu"):
@@ -149,6 +153,13 @@ class ExitRAG:
                 reader_model,
                 **reader_kwargs,
             )
+            if reader_require_gpu:
+                placement = getattr(self.reader, "hf_device_map", {})
+                invalid = [value for value in placement.values()
+                           if not (isinstance(value, int) or str(value).startswith("cuda"))]
+                if invalid or any(parameter.device.type != "cuda" for parameter in self.reader.parameters()):
+                    raise RuntimeError("Reader requires GPU-only placement; CPU/disk offload detected. "
+                                       "Use more VRAM or a lower reader dtype.")
             self.reader.eval()
             self.reader_tokenizer = AutoTokenizer.from_pretrained(
                 reader_model,

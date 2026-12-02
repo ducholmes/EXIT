@@ -143,4 +143,7 @@ def test_2wiki_notebook_compiles():
     for cell in notebook['cells']:
         if cell['cell_type'] == 'code':
             assert cell['outputs'] == [] and cell['execution_count'] is None
-            compile(''.join(cell['source']), '<2wiki-cell>', 'exec')
+            source = ''.join(cell['source'])
+            if any(line.lstrip().startswith(('!', '%')) for line in source.splitlines()):
+                continue  # Native IPython shell/magic cells are not Python syntax.
+            compile(source, '<2wiki-cell>', 'exec')

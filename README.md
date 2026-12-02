@@ -131,6 +131,53 @@ The Transformers reader has a separate `--reader-dtype` option with the same
 choices. Use `--reader-dtype float32` for unquantized FP32 reader weights;
 `auto` preserves the existing FP16 GPU default. This option does not affect
 Gemini or the compressor. Choose a new output when changing reader precision.
+
+### Two-stage EXIT on two T4 GPUs
+
+Use the staged runner when keeping EXIT FP32 and the reader FP16 together causes
+VRAM pressure or leaves compression running on only one GPU:
+
+```bash
+python -m staged_reproduce --input /path/retrieved-top20.jsonl --output outputs/top5-staged.jsonl --dataset 2wiki --split dev --top-k 5 --gpus 0,1 --no-4bit --compression-compute-dtype float32 --reader-dtype float16 --batch-size 1 --latency-repeats 1
+```
+
+Each GPU runs one EXIT copy, assigned questions by original index modulo worker
+count. Compression is persisted before two compressor processes exit. Only then
+does a new process load the reader across the selected GPUs, using at most 85%
+of measured free VRAM per GPU for model placement. CPU/disk offload is rejected;
+there is no automatic precision reduction. The remaining VRAM is a reserve, not
+a guarantee against OOM for long prompts/generation. Model splitting across
+GPUs is sequential layer execution and does not imply a twofold reader speedup.
+
+Atomic per-question JSON checkpoints and `manifest.json` live in
+`<output>.stages/`. Keep/restore that entire directory from Kaggle Input into
+Working to resume with the same command; no special resume flag is needed for
+staged checkpoints. The final JSONL is assembled in original question order and
+its summary is written only when every answer exists. Incomplete questions are
+retried, and completed compression is reused without reloading EXIT if no work
+remains. Changes to input hash or semantic settings reject resume. GPU allocation
+may change since the assignment is derived from global question indices.
+
+Old `reproduce.py` results can be migrated into a **new** staged output:
+
+```bash
+python -m staged_reproduce --input /path/retrieved-top20.jsonl --output outputs/top5-staged.jsonl --top-k 5 --resume-from /kaggle/input/checkpoint/old.jsonl --confirm-legacy-compression-settings
+```
+
+The companion `old.jsonl.progress.json` is required and remains read-only. Input
+hash, question index/ID/query/answers and stored run settings must match. Old
+manifests often omitted compressor dtype/quantization/revisions: the confirmation
+flag attests that these were checked against the original command (default here:
+EXIT FP32 without quantization). It cannot override a known conflicting field.
+Do not infer precision from the old output filename. For example, the name may
+contain `reader-fp32` even though its manifest records `reader_dtype: float16`.
+
+Start with `--limit 100` and a separate pilot output. Per-question compression,
+reading and summed service times remain separate from invocation wall time,
+which includes model loading and parallel scheduling. Summary latency standard
+deviation is across per-question means. Saved wall totals cover successful
+invocations only; they do not include killed sessions. No GPU timing claims are
+made until the notebook pilot has run on the actual Kaggle environment.
 | Threshold | 0.5 |
 | Readers | Llama-3.1-8B-Instruct and Llama-3.1-70B-Instruct |
 | Splits | NQ dev, TriviaQA test, HotpotQA dev, 2WikiMultiHopQA dev |
